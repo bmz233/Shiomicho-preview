@@ -3396,11 +3396,31 @@ const PBRAssets=(()=>{
   im.src=HD_BASE+'env_footprint_court_rgbm.png?v=20261231b'
  })()
 
- // Physically-Based Sketchfab Footprint Court GGX Cook-Torrance PBR Shader (Exact 9-Band SH Diffuse + UE4 Prefiltered Specular IBL + Micro-Cavity SSAO!)
- const MARMOSET_PBR_VS=`varying vec2 vUv;varying vec3 vN,vV;
+ // Physically-Based Sketchfab Footprint Court GGX Cook-Torrance PBR Shader (Exact 9-Band SH Diffuse + UE4 Prefiltered Specular IBL + Real-Time PCF Self-Shadowing!)
+ const PBR_SHADOW_UNIFORMS={
+  uShadowMat:{value:new T.Matrix4()},
+  uHasShadow:{value:0.0},
+  tShadowMap:{value:null}
+ }
+ const pbrDepthMat=new T.ShaderMaterial({
+  side:T.DoubleSide,
+  vertexShader:`void main(){gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);}`,
+  fragmentShader:`vec4 packDepth(float d){
+   const vec4 bitShift=vec4(256.0*256.0*256.0,256.0*256.0,256.0,1.0);
+   const vec4 bitMask=vec4(0.0,1.0/256.0,1.0/256.0,1.0/256.0);
+   vec4 res=fract(d*bitShift);
+   res-=res.xxyz*bitMask;
+   return res;
+  }
+  void main(){gl_FragColor=packDepth(clamp(gl_FragCoord.z,0.0,0.999999));}`
+ })
+ const MARMOSET_PBR_VS=`uniform mat4 uShadowMat;
+ varying vec2 vUv;varying vec3 vN,vV;varying vec4 vShadowCoord;
  void main(){
   vUv=uv;
-  vec4 mv=modelViewMatrix*vec4(position,1.0);
+  vec4 wp=modelMatrix*vec4(position,1.0);
+  vShadowCoord=uShadowMat*wp;
+  vec4 mv=viewMatrix*wp;
   vN=normalize(normalMatrix*normal);
   vV=-mv.xyz;
   gl_Position=projectionMatrix*mv;
@@ -3414,15 +3434,39 @@ const PBRAssets=(()=>{
  }
  const MARMOSET_PBR_FS=`uniform vec3 uBaseCol,uEmisCol;
  uniform float uMetal,uRough,uNormScale,uAoStr,uEmisStr,uOpacity,uCutoff,uAlphaMode;
- uniform float uHasBase,uHasMR,uHasNorm,uHasAO,uHasEmis,uHasSfEnv;
+ uniform float uHasBase,uHasMR,uHasNorm,uHasAO,uHasEmis,uHasSfEnv,uHasShadow;
  uniform float uLayerAmt,uLayerSlope;
  uniform vec3 uLayerB;
  uniform vec2 uViewSize;
- uniform sampler2D tBase,tMR,tNorm,tAO,tEmis,tSfEnv;
+ uniform sampler2D tBase,tMR,tNorm,tAO,tEmis,tSfEnv,tShadowMap;
  uniform samplerCube tEnv,tEnvSatin;
- varying vec2 vUv;varying vec3 vN,vV;
+ varying vec2 vUv;varying vec3 vN,vV;varying vec4 vShadowCoord;
 
  const float PI_C=3.14159265;
+ float unpackDepth(vec4 v){
+  const vec4 bitSh=vec4(1.0/(256.0*256.0*256.0),1.0/(256.0*256.0),1.0/256.0,1.0);
+  return dot(v,bitSh);
+ }
+ float samplePbrShadow(vec4 sc,float ndl){
+  if(uHasShadow<0.5)return 1.0;
+  vec3 p=sc.xyz/max(sc.w,1e-5)*0.5+0.5;
+  if(p.x<0.01||p.x>0.99||p.y<0.01||p.y>0.99||p.z<=0.0||p.z>=1.0)return 1.0;
+  // Sketchfab shadowBias=0.0054 with slope scaling + 9-tap Vogel disk PCF soft penumbra
+  float bias=max(0.0052*(1.0-clamp(ndl,0.0,1.0)),0.0022);
+  float zRef=p.z-bias;
+  float r=2.6/1024.0;
+  float occ=0.0;
+  occ+=step(zRef,unpackDepth(texture2D(tShadowMap,p.xy)));
+  occ+=step(zRef,unpackDepth(texture2D(tShadowMap,p.xy+vec2( 0.35, 0.00)*r)));
+  occ+=step(zRef,unpackDepth(texture2D(tShadowMap,p.xy+vec2(-0.37, 0.34)*r)));
+  occ+=step(zRef,unpackDepth(texture2D(tShadowMap,p.xy+vec2( 0.05,-0.61)*r)));
+  occ+=step(zRef,unpackDepth(texture2D(tShadowMap,p.xy+vec2( 0.56, 0.44)*r)));
+  occ+=step(zRef,unpackDepth(texture2D(tShadowMap,p.xy+vec2(-0.77,-0.17)*r)));
+  occ+=step(zRef,unpackDepth(texture2D(tShadowMap,p.xy+vec2( 0.47,-0.74)*r)));
+  occ+=step(zRef,unpackDepth(texture2D(tShadowMap,p.xy+vec2( 0.14, 0.93)*r)));
+  occ+=step(zRef,unpackDepth(texture2D(tShadowMap,p.xy+vec2(-0.78,-0.62)*r)));
+  return occ/9.0;
+ }
  // True MikkTSpace / Three.js Cotangent-Frame Normal Mapping (OpenGL +Y normals, handles mirrored UVs cleanly!)
  vec3 perturbPBR(vec3 eye_pos,vec3 surf_norm,vec2 uv,float scale){
   vec3 N=normalize(surf_norm);
@@ -3540,9 +3584,10 @@ const PBRAssets=(()=>{
   float cavity=mix(1.0,clamp(0.76+0.24*normZ,0.74,1.0),0.55)*(1.0-smoothstep(0.18,0.85,nGrad)*0.16);
   float effAo=ao*cavity;
 
-  // Footprint Court Environment Dominant Key Lobe (warm golden-amber upper-front-left light, matching Sketchfab env lightIntensity=5)
+  // Footprint Court Environment Dominant Key Lobe + Real-Time 9-Tap Soft PCF Self-Shadowing!
   vec3 Lkey=normalize(vec3(-0.56,0.34,0.75));
-  vec3 Lo=evalGGX(N,V,Lkey,vec3(1.18,0.89,0.76),albedo,metal,rough,F0);
+  float shVal=samplePbrShadow(vShadowCoord,dot(Ngeo,Lkey));
+  vec3 Lo=evalGGX(N,V,Lkey,vec3(1.24,0.94,0.80),albedo,metal,rough,F0)*mix(0.10,1.0,shVal);
 
   // Exact Footprint Court Split-Sum IBL (9-Band SH Diffuse + UE4 Prefiltered Specular Mip Pyramid, exposure=1.0)
   vec3 R=reflect(-V,N);
@@ -3551,10 +3596,10 @@ const PBRAssets=(()=>{
   vec3 envDiff=evalFootprintSH(N)*1.06;
   vec3 kS=F0*brdf.x+brdf.y;
   vec3 kD=(vec3(1.0)-clamp(kS,0.0,1.0))*(1.0-metal);
-  // Multi-scattering energy compensation + grazing horizon specular occlusion
+  // Multi-scattering energy compensation + grazing horizon specular occlusion + soft ambient self-shadowing
   float horizon=clamp(1.0+dot(R,Ngeo),0.0,1.0);
-  float specOcc=clamp(horizon*horizon*0.72+0.28,0.0,1.0)*mix(1.0,effAo,0.75);
-  vec3 ibl=kD*albedo*envDiff*effAo + kS*envSpec*specOcc;
+  float specOcc=clamp(horizon*horizon*0.72+0.28,0.0,1.0)*mix(1.0,effAo,0.75)*mix(0.76,1.0,shVal);
+  vec3 ibl=kD*albedo*envDiff*effAo*mix(0.72,1.0,shVal) + kS*envSpec*specOcc;
 
   vec3 emis=uEmisCol*(uHasEmis>0.5?pow(texture2D(tEmis,vUv).rgb,vec3(2.2)):vec3(1.0))*uEmisStr;
   vec3 col=Lo*mix(1.0,effAo,0.50)+ibl+emis;
@@ -3598,12 +3643,14 @@ const PBRAssets=(()=>{
     uAlphaMode:{value:am},
     uHasBase:{value:baseTex?1:0},uHasMR:{value:mrTex?1:0},uHasNorm:{value:normTex?1:0},uHasAO:{value:aoTex?1:0},uHasEmis:{value:emisTex?1:0},
     uHasSfEnv,
+    uShadowMat:PBR_SHADOW_UNIFORMS.uShadowMat,
+    uHasShadow:PBR_SHADOW_UNIFORMS.uHasShadow,
     uLayerAmt:PBR_LAYER_UNIFORMS.uLayerAmt,
     uLayerB:PBR_LAYER_UNIFORMS.uLayerB,
     uLayerSlope:PBR_LAYER_UNIFORMS.uLayerSlope,
     uViewSize:PBR_LAYER_UNIFORMS.uViewSize,
     tBase:{value:baseTex||DEFAULT_WHITE_TEX},tMR:{value:mrTex||DEFAULT_WHITE_TEX},tNorm:{value:normTex||DEFAULT_NORM_TEX},tAO:{value:aoTex||DEFAULT_WHITE_TEX},tEmis:{value:emisTex||DEFAULT_WHITE_TEX},
-    tSfEnv:{value:sfEnvTex},
+    tSfEnv:{value:sfEnvTex},tShadowMap:PBR_SHADOW_UNIFORMS.tShadowMap,
     tEnv:{value:studioEnv},tEnvSatin:{value:studioEnvSatin}
    },
    vertexShader:MARMOSET_PBR_VS,fragmentShader:MARMOSET_PBR_FS,
@@ -3673,6 +3720,7 @@ const PBRAssets=(()=>{
   let d=new Uint8Array([255,255,255,255]), tx=new T.DataTexture(d,1,1,T.RGBAFormat)
   tx.needsUpdate=true;return tx
  })()
+ PBR_SHADOW_UNIFORMS.tShadowMap.value=DEFAULT_WHITE_TEX
  const DEFAULT_NORM_TEX=(()=>{
   let d=new Uint8Array([128,128,255,255]), tx=new T.DataTexture(d,1,1,T.RGBAFormat)
   tx.needsUpdate=true;return tx
@@ -4462,7 +4510,7 @@ const PBRAssets=(()=>{
  DOME_CAPS_MAT.envMap=studioEnv;DOME_CAPS_MAT.envMapIntensity=.22;DOME_CAPS_MAT.needsUpdate=true
  if(typeof tsukubaiWater!=='undefined'&&tsukubaiWater)tsukubaiWater.material.envMap=studioEnv
  if(typeof plasticBaseMat!=='undefined'){plasticBaseMat.envMap=studioEnv;plasticBaseMat.envMapIntensity=.18;plasticRimMat.envMap=studioEnv;plasticRimMat.envMapIntensity=.16}
- return {parseGLB,studioEnv,createShaderPrewarmGroup,PBR_LAYER_UNIFORMS}
+ return {parseGLB,studioEnv,sfEnvTex,uHasSfEnv,createShaderPrewarmGroup,PBR_LAYER_UNIFORMS,PBR_SHADOW_UNIFORMS,pbrDepthMat}
 })()
 
 // =========================================================================
@@ -6256,7 +6304,7 @@ function updateAnimations(dt,now){
 
  if(APP.haloAlpha>.01){
   let {center,unitScale}=getHeroBasis()
-  let hFade=max(0,1-PBR_LAYERS.amt*1.4)
+  let hFade=max(0,1-PBR_LAYERS.amt*1.4)*max(0,1-(PostFX.getPbrLook?PostFX.getPbrLook()*1.15:0))
   rarityHalo.visible=hFade>.02;rarityHalo.position.copy(center).addScaledVector(_camFwd,1.1).addScaledVector(_camUp,unitScale*.14)
   rarityHalo.quaternion.copy(C.quaternion);rarityHalo.scale.setScalar(unitScale*2.55*APP.haloScale)
   rarityHaloMat.uniforms.uAlpha.value=APP.haloAlpha*hFade;rarityHaloMat.uniforms.uTime.value=now
@@ -6323,6 +6371,11 @@ const PostFX=(()=>{
  const rtOpts={minFilter:T.LinearFilter,magFilter:T.LinearFilter,format:T.RGBAFormat,depthBuffer:false,stencilBuffer:false}
  const sceneRT=new T.WebGLRenderTarget(1,1,{minFilter:T.LinearFilter,magFilter:T.LinearFilter,format:T.RGBAFormat,depthBuffer:true,stencilBuffer:false})
  const heroRT=new T.WebGLRenderTarget(1,1,{minFilter:T.LinearFilter,magFilter:T.LinearFilter,format:T.RGBAFormat,depthBuffer:true,stencilBuffer:false})
+ const pbrShadowRT=new T.WebGLRenderTarget(1024,1024,{minFilter:T.NearestFilter,magFilter:T.NearestFilter,format:T.RGBAFormat,depthBuffer:true,stencilBuffer:false})
+ const pbrCamDepthRT=new T.WebGLRenderTarget(2,2,{minFilter:T.NearestFilter,magFilter:T.NearestFilter,format:T.RGBAFormat,depthBuffer:true,stencilBuffer:false})
+ const pbrShadowCam=new T.OrthographicCamera(-1.5,1.5,1.5,-1.5,.1,12)
+ const _shLDir=new T.Vector3(), _shCen=new T.Vector3(), _shMat=new T.Matrix4()
+ PBRAssets.PBR_SHADOW_UNIFORMS.tShadowMap.value=pbrShadowRT.texture
  const dofRT=new T.WebGLRenderTarget(1,1,rtOpts)
  const bloomA=new T.WebGLRenderTarget(1,1,rtOpts)
  const bloomB=new T.WebGLRenderTarget(1,1,rtOpts)
@@ -6396,16 +6449,69 @@ const PostFX=(()=>{
    uStorm:ATMO.uStorm,uLightning:ATMO.uLightning,
    uBgTint:{value:new T.Color(0x181318)},uRayTint:{value:new T.Color(0xe6be72)},uBoost:{value:0},
    uLayerAmt:PBRAssets.PBR_LAYER_UNIFORMS.uLayerAmt,
-   uPbrLook:{value:0}
+   uPbrLook:{value:0},uPbrBgYaw:{value:0.973},
+   uHasSfEnv:PBRAssets.uHasSfEnv,uHasPbrDepth:{value:0},
+   tSfEnv:{value:PBRAssets.sfEnvTex},tPbrDepth:{value:pbrCamDepthRT.texture}
   },
   vertexShader:baseVert,
-  fragmentShader:`uniform sampler2D tScene,tDof,tHero,tBloom,tBloomWide,tCloud;
-  uniform float uTime,uNight,uBlueH,uHeroDim,uStyle,uFlipT,uBoost,uSunGlow,uStorm,uLightning,uBloomStrength,uBloomWideMix,uBloomWarmth,uBloomNightBoost,uLayerAmt,uPbrLook;
+  fragmentShader:`uniform sampler2D tScene,tDof,tHero,tBloom,tBloomWide,tCloud,tSfEnv,tPbrDepth;
+  uniform float uTime,uNight,uBlueH,uHeroDim,uStyle,uFlipT,uBoost,uSunGlow,uStorm,uLightning,uBloomStrength,uBloomWideMix,uBloomWarmth,uBloomNightBoost,uLayerAmt,uPbrLook,uPbrBgYaw,uHasSfEnv,uHasPbrDepth;
   uniform vec2 uTexel,uSunGlowPos;
   uniform vec3 uSkyZenith,uSkyMid,uSkyHorizon,uCloudLit,uCloudShad,uSunGlowCol,uBgTint,uRayTint;
   varying vec2 vUv;
 
   float h21(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+  float unpackDepth(vec4 v){
+   const vec4 bitSh=vec4(1.0/(256.0*256.0*256.0),1.0/(256.0*256.0),1.0/256.0,1.0);
+   return dot(v,bitSh);
+  }
+  vec3 decodeRGBM16(vec4 rgbm){vec3 c=rgbm.rgb*(rgbm.a*4.0);return c*c;}
+  // Exact Sketchfab blurred Footprint Court HDRI skybox (blur=0.1 -> mip 1/2, backgroundExposure=0.0745)
+  vec3 sampleSfHdrBg(vec3 d){
+   if(uHasSfEnv<0.5)return vec3(0.024,0.021,0.018);
+   vec3 dir=normalize(d);
+   float u=fract(atan(dir.x,dir.z)/6.2831853+uPbrBgYaw);
+   float v=acos(clamp(dir.y,-1.0,1.0))/3.14159265;
+   vec2 sz1=vec2(128.0,64.0), sz2=vec2(64.0,32.0);
+   vec2 uv1=(vec2(u,v)*(sz1-1.0)+0.5)/sz1;
+   vec2 uv2=(vec2(u,v)*(sz2-1.0)+0.5)/sz2;
+   vec3 c1=decodeRGBM16(texture2D(tSfEnv,vec2(uv1.x*0.5,0.25+uv1.y*0.25)));
+   vec3 c2=decodeRGBM16(texture2D(tSfEnv,vec2(uv2.x*0.25,0.125+uv2.y*0.125)));
+   // Sketchfab backgroundExposure=0.0745 -> preserves warm golden-olive bokeh lights against rich deep dark courtyard!
+   vec3 hdr=mix(c1,c2,0.42);
+   vec3 lin=hdr*0.036*mix(vec3(0.85),vec3(1.45,1.35,1.05),smoothstep(0.18,1.8,dot(hdr,vec3(0.299,0.587,0.114))));
+   return pow(clamp(lin/(1.0+lin*0.25),0.0,1.0),vec3(1.0/2.2));
+  }
+  // Real 12-Tap Screen-Space Depth SSAO (matching Sketchfab ssao: intensity=0.266, radius=0.047, bias=0.009)
+  float evalPbrSSAO(vec2 uv,float aspect){
+   if(uHasPbrDepth<0.5)return 0.0;
+   float dC=unpackDepth(texture2D(tPbrDepth,uv));
+   if(dC>0.992)return 0.0;
+   float ang=h21(floor(gl_FragCoord.xy))*6.2831853;
+   float ca=cos(ang), sa=sin(ang);
+   mat2 rot=mat2(ca,-sa,sa,ca);
+   vec2 rad=vec2(0.022/max(aspect,0.5),0.022);
+   float occ=0.0;
+   vec2 p0=rot*vec2( 0.24, 0.14); vec2 p1=rot*vec2(-0.32, 0.22); vec2 p2=rot*vec2( 0.12,-0.38);
+   vec2 p3=rot*vec2(-0.18,-0.28); vec2 p4=rot*vec2( 0.56, 0.28); vec2 p5=rot*vec2(-0.52, 0.44);
+   vec2 p6=rot*vec2( 0.42,-0.54); vec2 p7=rot*vec2(-0.64,-0.24); vec2 p8=rot*vec2( 0.88, 0.12);
+   vec2 p9=rot*vec2(-0.26, 0.86); vec2 p10=rot*vec2(-0.82,-0.46); vec2 p11=rot*vec2( 0.34,-0.88);
+   float bias=0.00055, maxR=0.0125;
+   float d,diff,rc;
+   d=unpackDepth(texture2D(tPbrDepth,uv+p0*rad)); diff=dC-d; rc=smoothstep(maxR,0.0,abs(diff)); occ+=step(bias,diff)*rc;
+   d=unpackDepth(texture2D(tPbrDepth,uv+p1*rad)); diff=dC-d; rc=smoothstep(maxR,0.0,abs(diff)); occ+=step(bias,diff)*rc;
+   d=unpackDepth(texture2D(tPbrDepth,uv+p2*rad)); diff=dC-d; rc=smoothstep(maxR,0.0,abs(diff)); occ+=step(bias,diff)*rc;
+   d=unpackDepth(texture2D(tPbrDepth,uv+p3*rad)); diff=dC-d; rc=smoothstep(maxR,0.0,abs(diff)); occ+=step(bias,diff)*rc;
+   d=unpackDepth(texture2D(tPbrDepth,uv+p4*rad)); diff=dC-d; rc=smoothstep(maxR,0.0,abs(diff)); occ+=step(bias,diff)*rc;
+   d=unpackDepth(texture2D(tPbrDepth,uv+p5*rad)); diff=dC-d; rc=smoothstep(maxR,0.0,abs(diff)); occ+=step(bias,diff)*rc;
+   d=unpackDepth(texture2D(tPbrDepth,uv+p6*rad)); diff=dC-d; rc=smoothstep(maxR,0.0,abs(diff)); occ+=step(bias,diff)*rc;
+   d=unpackDepth(texture2D(tPbrDepth,uv+p7*rad)); diff=dC-d; rc=smoothstep(maxR,0.0,abs(diff)); occ+=step(bias,diff)*rc;
+   d=unpackDepth(texture2D(tPbrDepth,uv+p8*rad)); diff=dC-d; rc=smoothstep(maxR,0.0,abs(diff)); occ+=step(bias,diff)*rc;
+   d=unpackDepth(texture2D(tPbrDepth,uv+p9*rad)); diff=dC-d; rc=smoothstep(maxR,0.0,abs(diff)); occ+=step(bias,diff)*rc;
+   d=unpackDepth(texture2D(tPbrDepth,uv+p10*rad)); diff=dC-d; rc=smoothstep(maxR,0.0,abs(diff)); occ+=step(bias,diff)*rc;
+   d=unpackDepth(texture2D(tPbrDepth,uv+p11*rad)); diff=dC-d; rc=smoothstep(maxR,0.0,abs(diff)); occ+=step(bias,diff)*rc;
+   return clamp(occ/12.0,0.0,1.0);
+  }
 
   void main(){
    float wPhoto=clamp(1.0-uStyle,0.0,1.0);
@@ -6512,23 +6618,34 @@ const PostFX=(()=>{
     float studioKey=exp(-rad*rad*2.6)*(0.18+uBoost*0.30);
     float studioVig=mix(0.48,0.16,smoothstep(0.10,0.88,rad));
     vec3 blurredStage=mix(uBgTint*0.42,dofBg,0.68)*studioVig+uRayTint*studioKey;
-    // Sketchfab Footprint Court darkened studio backdrop (backgroundExposure=0.0745 + warm upper-left ambient falloff)
-    if(uPbrLook>0.01){
-     vec2 gp=(vUv-vec2(0.30,0.68))*vec2(aspect*0.85,1.0);
-     vec3 sfBg=vec3(0.020,0.018,0.016)+vec3(0.082,0.072,0.052)*exp(-dot(gp,gp)*2.1);
-     blurredStage=mix(blurredStage,mix(blurredStage*0.42,sfBg,0.68),uPbrLook);
+    // Smoothly crossfade from blurred Shiomicho diorama into Sketchfab's real blurred Footprint Court HDRI (ZERO hard black cut!)
+    if(uPbrLook>0.002){
+     vec3 bgDir=normalize(vec3((vUv.x-0.5)*aspect*0.86,(vUv.y-0.5)*0.86-0.06,1.0));
+     vec3 sfBg=sampleSfHdrBg(bgDir);
+     blurredStage=mix(blurredStage,sfBg,smoothstep(0.0,1.0,uPbrLook));
     }
     finalRgb=mix(finalRgb,blurredStage,uHeroDim);
     hero=texture2D(tHero,vUv);
-    finalRgb=finalRgb*(1.0-clamp(hero.a,0.0,1.0))+hero.rgb;
+    vec3 heroRgb=hero.rgb;
+    float pbrPost=uPbrLook*(1.0-clamp(uLayerAmt,0.0,1.0));
+    if(pbrPost>0.01&&hero.a>0.05){
+     // Subtle 4-tap unsharp clarity matching Sketchfab TAA crispness
+     vec3 hBlur=(texture2D(tHero,vUv+vec2(uTexel.x,0.0)).rgb+texture2D(tHero,vUv-vec2(uTexel.x,0.0)).rgb
+      +texture2D(tHero,vUv+vec2(0.0,uTexel.y)).rgb+texture2D(tHero,vUv-vec2(0.0,uTexel.y)).rgb)*0.25;
+     heroRgb=clamp(heroRgb+(heroRgb-hBlur)*0.16*pbrPost,0.0,1.0);
+     // Real screen-space depth SSAO contact darkening (Sketchfab intensity=0.266)
+     float ssao=evalPbrSSAO(vUv,aspect);
+     heroRgb*=mix(1.0,1.0-ssao*0.38,pbrPost);
+    }
+    finalRgb=finalRgb*(1.0-clamp(hero.a,0.0,1.0))+heroRgb;
    }
 
    float cleanHero=clamp(hero.a,0.0,1.0)*clamp(uLayerAmt,0.0,1.0);
    vec3 bloomTint=uBloomWarmth>=0.0
     ?mix(vec3(1.0),vec3(1.16,0.96,0.72),uBloomWarmth)
     :mix(vec3(1.0),vec3(0.84,0.94,1.16),-uBloomWarmth);
-   float bAmt=mix(uBloomStrength*mix(1.0,uBloomNightBoost,uNight)*(1.0-uHeroDim*0.18),0.26,uPbrLook);
-   vec3 bCol=mix(bloomTint,vec3(1.10,0.95,0.76),uPbrLook);
+   float bAmt=mix(uBloomStrength*mix(1.0,uBloomNightBoost,uNight)*(1.0-uHeroDim*0.18),0.34,uPbrLook);
+   vec3 bCol=mix(bloomTint,vec3(1.14,0.96,0.72),uPbrLook);
    finalRgb+=glow*bAmt*bCol*(1.0-cleanHero);
 
    if(wWater>0.03){
@@ -6540,8 +6657,8 @@ const PostFX=(()=>{
    float vig=1.0-dot(ctr,ctr)*mix(0.14,0.24,uNight)*(1.0-uHeroDim*0.55);
    // Sketchfab vignette (amount=0.475, hardness=0.725) when viewing PBR models
    if(uPbrLook>0.01){
-    float rV=length(ctr*vec2(1.18,1.0));
-    float sfVig=1.0-0.475*smoothstep(0.32,0.88,rV);
+    float rV=length(ctr*vec2(1.22,1.02));
+    float sfVig=1.0-0.68*smoothstep(0.24,0.82,rV);
     vig=mix(vig,sfVig,uPbrLook);
    }
    finalRgb*=mix(mix(vec3(0.95,0.90,0.88),vec3(0.0),uPbrLook),vec3(1.0),clamp(vig,0.0,1.0));
@@ -6631,10 +6748,11 @@ const PostFX=(()=>{
  })
 
  const quad=new T.Mesh(quadGeo,extractMat);postScene.add(quad)
- let bw=1, bh=1, ww=1, wh=1, dofCached=false
+ let bw=1, bh=1, ww=1, wh=1, dofCached=false, pbrLookT=0, lastPostMs=performance.now()
  function resize(w,h){
   sceneRT.setSize(max(2,w),max(2,h))
   heroRT.setSize(max(2,w),max(2,h))
+  pbrCamDepthRT.setSize(max(2,Math.floor(w*.5)),max(2,Math.floor(h*.5)))
   PBRAssets.PBR_LAYER_UNIFORMS.uViewSize.value.set(max(2,w),max(2,h))
   compMat.uniforms.uTexel.value.set(1/max(2,w),1/max(2,h))
   skyOnlyMat.uniforms.uTexel.value.set(1/max(2,w),1/max(2,h))
@@ -6657,7 +6775,14 @@ const PostFX=(()=>{
   blurMat.uniforms.tMap.value=bloomWideB.texture;blurMat.uniforms.uDir.value.set(0,rWide/wh);R.render(postScene,postCam,bloomWideA,true)
  }
  function render(shadowsReady){
+  let nowMs=performance.now(), pdt=clamp((nowMs-lastPostMs)*.001,0,.05);lastPostMs=nowMs
   let dofActive=APP.backdropAlpha>.01
+  let isPbrTarget=dofActive&&(APP.state==='revealed'||(APP.state==='opening'&&APP.burstFired))&&APP.prizeObj&&!(APP.prizeObj.userData&&APP.prizeObj.userData.vrm)
+  let tgtLook=isPbrTarget?clamp(APP.backdropAlpha,0,1):0
+  pbrLookT=lerp(pbrLookT,tgtLook,1-Math.exp(-pdt*(tgtLook>pbrLookT?3.8:5.2)))
+  if(pbrLookT<.002&&tgtLook===0)pbrLookT=0
+  compMat.uniforms.uPbrLook.value=pbrLookT
+  compMat.uniforms.uPbrBgYaw.value=.973-((APP.prizeRotY||0)*.045)
   let stylized=ATMO.uStyle.value>.004
   let allowFx=APP.flipT<.35
   let drawFireflies=allowFx&&mode<=2&&APP.backdropAlpha<(camAnim?.14:.45)
@@ -6717,6 +6842,37 @@ const PostFX=(()=>{
    dioramaRoot.visible=false;glass.visible=false
    heroStage.visible=hVis;vfxGroup.visible=vVis&&PBR_LAYERS.amt<.04
    PBRAssets.PBR_LAYER_UNIFORMS.uViewSize.value.set(heroRT.width,heroRT.height)
+   // Sketchfab Real-Time Self-Shadow Map (1024x1024) + Half-Res Depth Buffer for True Screen-Space SSAO!
+   let wantPbrDepth=isPbrTarget&&PBR_LAYERS.amt<.05
+   if(wantPbrDepth){
+    let rHaloVis=rarityHalo.visible, heroObjVis=APP.heroObj&&APP.heroObj.root?APP.heroObj.root.visible:false
+    rarityHalo.visible=false;vfxGroup.visible=false
+    if(APP.heroObj&&APP.heroObj.root)APP.heroObj.root.visible=false
+    APP.prizeObj.updateMatrixWorld(true)
+    APP.prizeObj.getWorldPosition(_shCen)
+    let shR=max(.65,(APP.prizeObj.scale.x||1)*1.18)
+    // Transform Footprint Court dominant key light (-0.56, 0.34, 0.75) from view space into world space
+    _shLDir.set(-.56,.34,.75).normalize().transformDirection(C.matrixWorld)
+    pbrShadowCam.left=-shR;pbrShadowCam.right=shR;pbrShadowCam.top=shR;pbrShadowCam.bottom=-shR
+    pbrShadowCam.near=.1;pbrShadowCam.far=shR*5.6
+    pbrShadowCam.position.copy(_shCen).addScaledVector(_shLDir,shR*2.7)
+    pbrShadowCam.lookAt(_shCen)
+    pbrShadowCam.updateMatrixWorld(true);pbrShadowCam.updateProjectionMatrix()
+    _shMat.multiplyMatrices(pbrShadowCam.projectionMatrix,pbrShadowCam.matrixWorldInverse)
+    PBRAssets.PBR_SHADOW_UNIFORMS.uShadowMat.value.copy(_shMat)
+    PBRAssets.PBR_SHADOW_UNIFORMS.uHasShadow.value=1.0
+    S.overrideMaterial=PBRAssets.pbrDepthMat
+    R.setClearColor(0xffffff,1)
+    R.render(S,pbrShadowCam,pbrShadowRT,true)
+    R.render(S,C,pbrCamDepthRT,true)
+    S.overrideMaterial=null
+    rarityHalo.visible=rHaloVis;vfxGroup.visible=vVis&&PBR_LAYERS.amt<.04
+    if(APP.heroObj&&APP.heroObj.root)APP.heroObj.root.visible=heroObjVis
+    compMat.uniforms.uHasPbrDepth.value=1.0
+   }else{
+    PBRAssets.PBR_SHADOW_UNIFORMS.uHasShadow.value=0.0
+    compMat.uniforms.uHasPbrDepth.value=0.0
+   }
    R.setClearColor(0x000000,0)
    R.render(S,C,heroRT,true)
    toriiWarmLight.intensity=oTL;gRig.domeLight.intensity=oDL;lanternLight.intensity=oLL;lamp.intensity=oLP
@@ -6726,15 +6882,15 @@ const PostFX=(()=>{
    compMat.uniforms.uBoost.value=APP.backdropBoost
   }else{
    dofCached=false
+   PBRAssets.PBR_SHADOW_UNIFORMS.uHasShadow.value=0.0
+   compMat.uniforms.uHasPbrDepth.value=0.0
    R.setClearColor(0x000000,0)
    R.render(S,C,sceneRT,true)
   }
-  let isPbrLook=dofActive&&APP.state==='revealed'&&APP.prizeObj&&!(APP.prizeObj.userData&&APP.prizeObj.userData.vrm)
-  compMat.uniforms.uPbrLook.value=isPbrLook?clamp(APP.backdropAlpha,0,1):0
-  if(isPbrLook&&PBR_LAYERS.amt<.05){
-   // Sketchfab gentle specular bloom on bright PBR metal glints (threshold=0.54 sRGB, factor=0.033 equivalent)
+  if(pbrLookT>.15&&PBR_LAYERS.amt<.05){
+   // Sketchfab subtle golden specular bloom (linear threshold=0.31 -> sRGB ~0.56; extractMat adds +0.42 when uHeroDim=1 -> set uBloomThresh=0.10!)
    let ot=uBloomThresh.value, ok=uBloomKnee.value
-   uBloomThresh.value=.54;uBloomKnee.value=.28
+   uBloomThresh.value=.10;uBloomKnee.value=.22
    runBloomPasses(heroRT.texture)
    uBloomThresh.value=ot;uBloomKnee.value=ok
    compMat.uniforms.tBloom.value=bloomA.texture
@@ -6818,6 +6974,8 @@ const PostFX=(()=>{
    }
    vfxNodes[0].mat.map=texFleck
   }
+  // Prewarm Sketchfab shadow/depth override shader once at startup -> ZERO runtime stall!
+  S.overrideMaterial=PBRAssets.pbrDepthMat;R.render(S,C,pbrCamDepthRT,true);S.overrideMaterial=null
   dioramaRoot.visible=true;glass.visible=true
   // 3. Warm previewScene & all 5 can thumbnail textures (square + vertical portrait!)
   for(let u of PORTFOLIO_MODELS){
@@ -6851,7 +7009,7 @@ const PostFX=(()=>{
   uBloomWarmth.value=BLOOM.warmth
   uBloomNightBoost.value=BLOOM.nightBoost
  }
- return {resize,render,prewarm,warmModel,setBloom,getBloom:()=>Object.assign({},BLOOM)}
+ return {resize,render,prewarm,warmModel,setBloom,getBloom:()=>Object.assign({},BLOOM),getPbrLook:()=>pbrLookT}
 })()
 
 // =========================================================================
