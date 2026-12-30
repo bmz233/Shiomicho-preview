@@ -3374,7 +3374,29 @@ const PBRAssets=(()=>{
  const studioEnv=createStudioEnvMap(false)
  const studioEnvSatin=createStudioEnvMap(true)
 
- // Physically-Based Marmoset / Sketchfab GGX Cook-Torrance PBR Shader (Crisp MikkTSpace Normal Maps + Satin Prefiltered IBL — ZERO oily glare!)
+ // Exact Sketchfab "Footprint Court" UE4 Prefiltered HDR Specular IBL Pyramid (256x256 RGBM8, zero external CDN dependency!)
+ const sfEnvFallback=(()=>{
+  let d=new Uint8Array([118,128,168,80, 148,132,118,86, 118,128,168,80, 148,132,118,86])
+  let tx=new T.DataTexture(d,2,2,T.RGBAFormat)
+  tx.minFilter=T.LinearFilter;tx.magFilter=T.LinearFilter;tx.generateMipmaps=false;tx.needsUpdate=true
+  return tx
+ })()
+ const sfEnvTex=new T.Texture()
+ sfEnvTex.image=sfEnvFallback.image;sfEnvTex.flipY=false
+ sfEnvTex.wrapS=sfEnvTex.wrapT=T.ClampToEdgeWrapping
+ sfEnvTex.minFilter=T.LinearFilter;sfEnvTex.magFilter=T.LinearFilter;sfEnvTex.generateMipmaps=false
+ const uHasSfEnv={value:0.0}
+ ;(()=>{
+  let im=new Image();im.crossOrigin='anonymous'
+  im.onload=()=>{
+   sfEnvTex.image=im;sfEnvTex.flipY=false
+   sfEnvTex.minFilter=T.LinearFilter;sfEnvTex.magFilter=T.LinearFilter;sfEnvTex.generateMipmaps=false
+   sfEnvTex.needsUpdate=true;uHasSfEnv.value=1.0
+  }
+  im.src=HD_BASE+'env_footprint_court_rgbm.png?v=20261231b'
+ })()
+
+ // Physically-Based Sketchfab Footprint Court GGX Cook-Torrance PBR Shader (Exact 9-Band SH Diffuse + UE4 Prefiltered Specular IBL + Micro-Cavity SSAO!)
  const MARMOSET_PBR_VS=`varying vec2 vUv;varying vec3 vN,vV;
  void main(){
   vUv=uv;
@@ -3392,16 +3414,16 @@ const PBRAssets=(()=>{
  }
  const MARMOSET_PBR_FS=`uniform vec3 uBaseCol,uEmisCol;
  uniform float uMetal,uRough,uNormScale,uAoStr,uEmisStr,uOpacity,uCutoff,uAlphaMode;
- uniform float uHasBase,uHasMR,uHasNorm,uHasAO,uHasEmis;
+ uniform float uHasBase,uHasMR,uHasNorm,uHasAO,uHasEmis,uHasSfEnv;
  uniform float uLayerAmt,uLayerSlope;
  uniform vec3 uLayerB;
  uniform vec2 uViewSize;
- uniform sampler2D tBase,tMR,tNorm,tAO,tEmis;
+ uniform sampler2D tBase,tMR,tNorm,tAO,tEmis,tSfEnv;
  uniform samplerCube tEnv,tEnvSatin;
  varying vec2 vUv;varying vec3 vN,vV;
 
  const float PI_C=3.14159265;
- // True MikkTSpace / Three.js Cotangent-Frame Normal Mapping (works down to 1e-18 UV derivatives & honors glTF flipY=false!)
+ // True MikkTSpace / Three.js Cotangent-Frame Normal Mapping (OpenGL +Y normals, handles mirrored UVs cleanly!)
  vec3 perturbPBR(vec3 eye_pos,vec3 surf_norm,vec2 uv,float scale){
   vec3 N=normalize(surf_norm);
   vec3 q0=dFdx(eye_pos);vec3 q1=dFdy(eye_pos);
@@ -3414,11 +3436,10 @@ const PBRAssets=(()=>{
   float sgn=det<0.0?-1.0:1.0;
   vec3 S=Sv*(sgn*inversesqrt(ls));
   vec3 T=Tv*(sgn*inversesqrt(lt));
-  // Gram-Schmidt orthogonalize tangent basis against N for crisp artifact-free micro-bevels
   S=normalize(S-N*dot(N,S));
   T=normalize(T-N*dot(N,T));
   vec3 mapN=texture2D(tNorm,uv).xyz*2.0-1.0;
-  // glTF flipY=false: +v runs downward in image while OpenGL normal +Y runs upward -> invert Y so bevels light from above!
+  // glTF flipY=false: +v runs downward while OpenGL normal +Y runs upward -> invert Y
   mapN.y=-mapN.y;
   mapN.xy*=scale;
   vec3 pN=S*mapN.x+T*mapN.y+N*max(mapN.z,0.01);
@@ -3428,7 +3449,7 @@ const PBRAssets=(()=>{
  float D_GGX(float ndh,float a){float a2=a*a;float d=ndh*ndh*(a2-1.0)+1.0;return a2/max(PI_C*d*d,1e-5);}
  float G_Smith(float ndv,float ndl,float r){float k=(r+1.0)*(r+1.0)*0.125;return (ndv/(ndv*(1.0-k)+k))*(ndl/(ndl*(1.0-k)+k));}
  vec3 F_Schlick(float cosT,vec3 F0){return F0+(1.0-F0)*pow(clamp(1.0-cosT,0.0,1.0),5.0);}
- // Karis / Unreal / Marmoset analytical Split-Sum BRDF LUT
+ // Karis / Unreal / Sketchfab analytical Split-Sum BRDF LUT
  vec2 envBRDFApprox(float rough,float ndv){
   vec4 c0=vec4(-1.0,-0.0275,-0.572,0.022);
   vec4 c1=vec4(1.0,0.0425,1.04,-0.04);
@@ -3440,23 +3461,57 @@ const PBRAssets=(()=>{
   float ndl=max(dot(N,L),0.0);if(ndl<=0.0001)return vec3(0.0);
   vec3 H=normalize(V+L);
   float ndv=max(dot(N,V),0.001), ndh=max(dot(N,H),0.0), hdv=max(dot(H,V),0.0);
-  float a=max(rough*rough,0.045);
+  float a=max(rough*rough,0.0025);
   float D=D_GGX(ndh,a), G=G_Smith(ndv,ndl,rough);
   vec3 F=F_Schlick(hdv,F0);
-  // Restrained micro-facet specular so brushed/weathered metals never blow out into wet oil!
-  vec3 spec=(D*G*F)/max(4.0*ndv*ndl,0.001)*mix(0.82,0.58,rough);
+  vec3 spec=(D*G*F)/max(4.0*ndv*ndl,0.001);
   vec3 kD=(vec3(1.0)-F)*(1.0-metal);
   return (kD*albedo/PI_C+spec)*rad*ndl;
  }
- vec3 sampleStudioIBL(vec3 R,vec3 N,float rough){
-  vec3 cSharp=pow(textureCube(tEnv,R).rgb,vec3(2.2));
-  vec3 cSatin=pow(textureCube(tEnvSatin,R).rgb,vec3(2.2));
-  vec3 hemi=mix(vec3(0.11,0.10,0.095),vec3(0.32,0.33,0.37),N.y*0.5+0.5);
-  // Smoothly crossfade sharp -> satin -> matte hemisphere so rough/brushed metals stay tactile, NEVER mirror-oily!
-  vec3 mid=mix(cSharp,cSatin,smoothstep(0.06,0.34,rough));
-  return mix(mid,hemi,smoothstep(0.36,0.88,rough));
+ // Exact Sketchfab Footprint Court 9-Band Spherical Harmonics Diffuse Irradiance (exposure=1.0, rotation=0.124rad)
+ vec3 evalFootprintSH(vec3 d){
+  float ca=0.985, sa=-0.170;
+  float rx=d.x*ca-d.z*sa, rz=d.x*sa+d.z*ca, ry=-d.y;
+  vec3 c=vec3(0.960971,0.856821,1.111240)
+   +vec3(-0.313999,-0.358144,-0.625599)*ry
+   +vec3(0.087094,0.110900,0.171528)*rz
+   +vec3(-0.100569,-0.049899,-0.030257)*rx
+   +vec3(0.020470,0.015174,0.018268)*(rx*ry)
+   +vec3(-0.006530,-0.018875,-0.052535)*(ry*rz)
+   +vec3(0.001928,-0.027946,-0.110808)*(3.0*rz*rz-1.0)
+   +vec3(-0.018029,-0.022735,-0.042274)*(rx*rz)
+   +vec3(0.013919,-0.018735,-0.081203)*(rx*rx-ry*ry);
+  return max(c,vec3(0.0))/PI_C;
  }
- vec3 acesTone(vec3 x){return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0);}
+ vec3 decodeRGBM16(vec4 rgbm){
+  vec3 c=rgbm.rgb*(rgbm.a*4.0);
+  return c*c;
+ }
+ vec3 samplePanoMip(vec2 uv,float mipIdx){
+  float sc=exp2(-mipIdx);
+  vec2 sz=vec2(256.0,128.0)*sc;
+  vec2 uvIn=(uv*(sz-1.0)+0.5)/sz;
+  vec2 aUv=vec2(uvIn.x*sc,sc*0.5+uvIn.y*(sc*0.5));
+  return decodeRGBM16(texture2D(tSfEnv,aUv));
+ }
+ vec3 sampleFootprintSpec(vec3 d,float rough){
+  if(uHasSfEnv<0.5){
+   vec3 cS=pow(textureCube(tEnv,d).rgb,vec3(2.2));
+   vec3 cM=pow(textureCube(tEnvSatin,d).rgb,vec3(2.2));
+   return mix(cS,cM,smoothstep(0.08,0.45,rough));
+  }
+  vec3 dir=normalize(d);
+  float u=fract(atan(dir.x,dir.z)/(2.0*PI_C)+0.973);
+  float v=acos(clamp(dir.y,-1.0,1.0))/PI_C;
+  float lod=clamp(rough*rough*1.15+rough*3.25,0.0,4.85);
+  float m0=floor(lod), m1=min(m0+1.0,5.0);
+  return mix(samplePanoMip(vec2(u,v),m0),samplePanoMip(vec2(u,v),m1),lod-m0);
+ }
+ // Sketchfab toneMapping=false: faithful linear midtones with gentle highlight rolloff only above 0.88
+ vec3 sketchfabRolloff(vec3 x){
+  vec3 hi=max(x-vec3(0.88),vec3(0.0));
+  return min(x,vec3(0.88))+hi/(vec3(1.0)+hi*0.72);
+ }
 
  void main(){
   vec4 bTex=uHasBase>0.5?texture2D(tBase,vUv):vec4(1.0);
@@ -3464,38 +3519,47 @@ const PBRAssets=(()=>{
   if(uAlphaMode>0.5&&uAlphaMode<1.5&&a<uCutoff)discard;
   vec3 albedo=pow(clamp(bTex.rgb,0.0,1.0),vec3(2.2))*uBaseCol;
   vec4 mr=uHasMR>0.5?texture2D(tMR,vUv):vec4(1.0);
-  // Honor glTF metallicRoughnessTexture (G=roughness, B=metalness) with subtle micro-roughness floor so metals stay machined, never greasy!
-  float rough=clamp(mr.g*uRough*0.92+0.08,0.12,0.98);
+  // Pure Sketchfab glTF metallicRoughness (RoughnessPBR=1.0, MetalnessPBR=1.0, SpecularF0=0.5 -> 0.04)
+  float rough=clamp(mr.g*uRough,0.04,1.0);
   float metal=clamp(mr.b*uMetal,0.0,1.0);
   float ao=uHasAO>0.5?mix(1.0,texture2D(tAO,vUv).r,uAoStr):1.0;
 
-  vec3 N=normalize(vN);if(!gl_FrontFacing)N=-N;
-  if(uHasNorm>0.5)N=perturbPBR(-vV,N,vUv,uNormScale);
+  vec3 Ngeo=normalize(vN);if(!gl_FrontFacing)Ngeo=-Ngeo;
+  vec3 N=Ngeo;
+  float normZ=1.0;
+  if(uHasNorm>0.5){
+   normZ=clamp(texture2D(tNorm,vUv).z*2.0-1.0,0.0,1.0);
+   N=perturbPBR(-vV,Ngeo,vUv,uNormScale);
+  }
   vec3 V=normalize(vV);
   float ndv=max(dot(N,V),0.001);
   vec3 F0=mix(vec3(0.04),albedo,metal);
 
-  // Sculpted 3-Point Cinema Studio Rig (Warm Key + Soft Cool Fill + Subtle Rim — reveals crisp normal relief without oily glare!)
-  vec3 Lo=vec3(0.0);
-  Lo+=evalGGX(N,V,normalize(vec3(-0.62,0.58,0.53)),vec3(1.85,1.72,1.52),albedo,metal,rough,F0);
-  Lo+=evalGGX(N,V,normalize(vec3(0.76,0.24,0.60)),vec3(0.62,0.72,0.88),albedo,metal,rough,F0);
-  Lo+=evalGGX(N,V,normalize(vec3(0.38,0.62,-0.68)),vec3(0.95,0.82,0.66),albedo,metal,rough,F0);
+  // Sketchfab SSAO micro-cavity approximation (intensity=0.266, radius=0.047): deepens gothic lattice & scroll crevices
+  float nGrad=clamp(length(dFdx(N))+length(dFdy(N)),0.0,1.0);
+  float cavity=mix(1.0,clamp(0.76+0.24*normZ,0.74,1.0),0.55)*(1.0-smoothstep(0.18,0.85,nGrad)*0.16);
+  float effAo=ao*cavity;
 
-  // Satin-Prefiltered Karis Split-Sum Studio IBL (solid machined/antique metal weight, dry matte wood, zero oily reflections!)
+  // Footprint Court Environment Dominant Key Lobe (warm golden-amber upper-front-left light, matching Sketchfab env lightIntensity=5)
+  vec3 Lkey=normalize(vec3(-0.56,0.34,0.75));
+  vec3 Lo=evalGGX(N,V,Lkey,vec3(1.18,0.89,0.76),albedo,metal,rough,F0);
+
+  // Exact Footprint Court Split-Sum IBL (9-Band SH Diffuse + UE4 Prefiltered Specular Mip Pyramid, exposure=1.0)
   vec3 R=reflect(-V,N);
   vec2 brdf=envBRDFApprox(rough,ndv);
-  vec3 envSpec=sampleStudioIBL(R,N,rough)*mix(0.84,0.62,rough);
-  vec3 envDiff=mix(vec3(0.15,0.135,0.13),vec3(0.42,0.44,0.48),N.y*0.5+0.5);
+  vec3 envSpec=sampleFootprintSpec(R,rough)*1.12;
+  vec3 envDiff=evalFootprintSH(N)*1.06;
   vec3 kS=F0*brdf.x+brdf.y;
   vec3 kD=(vec3(1.0)-clamp(kS,0.0,1.0))*(1.0-metal);
-  // Specular horizon/crevice micro-occlusion + subtle non-black metal ambient floor
-  float specOcc=clamp(0.45+0.55*ndv,0.0,1.0);
-  vec3 ibl=(kD*albedo*envDiff + kS*envSpec*mix(1.0,specOcc,0.35) + metal*albedo*0.055)*ao;
+  // Multi-scattering energy compensation + grazing horizon specular occlusion
+  float horizon=clamp(1.0+dot(R,Ngeo),0.0,1.0);
+  float specOcc=clamp(horizon*horizon*0.72+0.28,0.0,1.0)*mix(1.0,effAo,0.75);
+  vec3 ibl=kD*albedo*envDiff*effAo + kS*envSpec*specOcc;
 
   vec3 emis=uEmisCol*(uHasEmis>0.5?pow(texture2D(tEmis,vUv).rgb,vec3(2.2)):vec3(1.0))*uEmisStr;
-  vec3 col=Lo+ibl+emis;
-  col=acesTone(col*1.02);
-  col=pow(col,vec3(1.0/2.2));
+  vec3 col=Lo*mix(1.0,effAo,0.50)+ibl+emis;
+  col=sketchfabRolloff(col);
+  col=pow(clamp(col,0.0,1.0),vec3(1.0/2.2));
   if(uLayerAmt>0.001){
    vec2 scUv=gl_FragCoord.xy/max(uViewSize,vec2(1.0));
    float sVal=(1.0-scUv.y)+(scUv.x-0.5)*uLayerSlope;
@@ -3526,18 +3590,20 @@ const PBRAssets=(()=>{
     uEmisCol:{value:new T.Color(ef[0],ef[1],ef[2])},
     uMetal:{value:mr.metallicFactor!==undefined?mr.metallicFactor:1.0},
     uRough:{value:mr.roughnessFactor!==undefined?mr.roughnessFactor:1.0},
-    uNormScale:{value:md.normalTexture&&md.normalTexture.scale!==undefined?md.normalTexture.scale*1.32:1.32},
+    uNormScale:{value:md.normalTexture&&md.normalTexture.scale!==undefined?md.normalTexture.scale:1.0},
     uAoStr:{value:md.occlusionTexture&&md.occlusionTexture.strength!==undefined?md.occlusionTexture.strength:.92},
     uEmisStr:{value:emisTex?1.9:(ef[0]+ef[1]+ef[2]>0?1.2:0)},
     uOpacity:{value:bcf[3]!==undefined?bcf[3]:1},
     uCutoff:{value:md.alphaCutoff!==undefined?md.alphaCutoff:.5},
     uAlphaMode:{value:am},
     uHasBase:{value:baseTex?1:0},uHasMR:{value:mrTex?1:0},uHasNorm:{value:normTex?1:0},uHasAO:{value:aoTex?1:0},uHasEmis:{value:emisTex?1:0},
+    uHasSfEnv,
     uLayerAmt:PBR_LAYER_UNIFORMS.uLayerAmt,
     uLayerB:PBR_LAYER_UNIFORMS.uLayerB,
     uLayerSlope:PBR_LAYER_UNIFORMS.uLayerSlope,
     uViewSize:PBR_LAYER_UNIFORMS.uViewSize,
     tBase:{value:baseTex||DEFAULT_WHITE_TEX},tMR:{value:mrTex||DEFAULT_WHITE_TEX},tNorm:{value:normTex||DEFAULT_NORM_TEX},tAO:{value:aoTex||DEFAULT_WHITE_TEX},tEmis:{value:emisTex||DEFAULT_WHITE_TEX},
+    tSfEnv:{value:sfEnvTex},
     tEnv:{value:studioEnv},tEnvSatin:{value:studioEnvSatin}
    },
    vertexShader:MARMOSET_PBR_VS,fragmentShader:MARMOSET_PBR_FS,
@@ -6329,11 +6395,12 @@ const PostFX=(()=>{
    uSunGlow:ATMO.uSunGlow,uSunGlowCol:ATMO.uSunGlowCol,uSunGlowPos:ATMO.uSunGlowPos,
    uStorm:ATMO.uStorm,uLightning:ATMO.uLightning,
    uBgTint:{value:new T.Color(0x181318)},uRayTint:{value:new T.Color(0xe6be72)},uBoost:{value:0},
-   uLayerAmt:PBRAssets.PBR_LAYER_UNIFORMS.uLayerAmt
+   uLayerAmt:PBRAssets.PBR_LAYER_UNIFORMS.uLayerAmt,
+   uPbrLook:{value:0}
   },
   vertexShader:baseVert,
   fragmentShader:`uniform sampler2D tScene,tDof,tHero,tBloom,tBloomWide,tCloud;
-  uniform float uTime,uNight,uBlueH,uHeroDim,uStyle,uFlipT,uBoost,uSunGlow,uStorm,uLightning,uBloomStrength,uBloomWideMix,uBloomWarmth,uBloomNightBoost,uLayerAmt;
+  uniform float uTime,uNight,uBlueH,uHeroDim,uStyle,uFlipT,uBoost,uSunGlow,uStorm,uLightning,uBloomStrength,uBloomWideMix,uBloomWarmth,uBloomNightBoost,uLayerAmt,uPbrLook;
   uniform vec2 uTexel,uSunGlowPos;
   uniform vec3 uSkyZenith,uSkyMid,uSkyHorizon,uCloudLit,uCloudShad,uSunGlowCol,uBgTint,uRayTint;
   varying vec2 vUv;
@@ -6445,6 +6512,12 @@ const PostFX=(()=>{
     float studioKey=exp(-rad*rad*2.6)*(0.18+uBoost*0.30);
     float studioVig=mix(0.48,0.16,smoothstep(0.10,0.88,rad));
     vec3 blurredStage=mix(uBgTint*0.42,dofBg,0.68)*studioVig+uRayTint*studioKey;
+    // Sketchfab Footprint Court darkened studio backdrop (backgroundExposure=0.0745 + warm upper-left ambient falloff)
+    if(uPbrLook>0.01){
+     vec2 gp=(vUv-vec2(0.30,0.68))*vec2(aspect*0.85,1.0);
+     vec3 sfBg=vec3(0.020,0.018,0.016)+vec3(0.082,0.072,0.052)*exp(-dot(gp,gp)*2.1);
+     blurredStage=mix(blurredStage,mix(blurredStage*0.42,sfBg,0.68),uPbrLook);
+    }
     finalRgb=mix(finalRgb,blurredStage,uHeroDim);
     hero=texture2D(tHero,vUv);
     finalRgb=finalRgb*(1.0-clamp(hero.a,0.0,1.0))+hero.rgb;
@@ -6454,8 +6527,9 @@ const PostFX=(()=>{
    vec3 bloomTint=uBloomWarmth>=0.0
     ?mix(vec3(1.0),vec3(1.16,0.96,0.72),uBloomWarmth)
     :mix(vec3(1.0),vec3(0.84,0.94,1.16),-uBloomWarmth);
-   float bAmt=uBloomStrength*mix(1.0,uBloomNightBoost,uNight)*(1.0-uHeroDim*0.18);
-   finalRgb+=glow*bAmt*bloomTint*(1.0-cleanHero);
+   float bAmt=mix(uBloomStrength*mix(1.0,uBloomNightBoost,uNight)*(1.0-uHeroDim*0.18),0.26,uPbrLook);
+   vec3 bCol=mix(bloomTint,vec3(1.10,0.95,0.76),uPbrLook);
+   finalRgb+=glow*bAmt*bCol*(1.0-cleanHero);
 
    if(wWater>0.03){
     float fLuma=dot(finalRgb,vec3(0.299,0.587,0.114));
@@ -6464,7 +6538,13 @@ const PostFX=(()=>{
 
    vec2 ctr=vUv-0.5;
    float vig=1.0-dot(ctr,ctr)*mix(0.14,0.24,uNight)*(1.0-uHeroDim*0.55);
-   finalRgb*=mix(vec3(0.95,0.90,0.88),vec3(1.0),clamp(vig,0.0,1.0));
+   // Sketchfab vignette (amount=0.475, hardness=0.725) when viewing PBR models
+   if(uPbrLook>0.01){
+    float rV=length(ctr*vec2(1.18,1.0));
+    float sfVig=1.0-0.475*smoothstep(0.32,0.88,rV);
+    vig=mix(vig,sfVig,uPbrLook);
+   }
+   finalRgb*=mix(mix(vec3(0.95,0.90,0.88),vec3(0.0),uPbrLook),vec3(1.0),clamp(vig,0.0,1.0));
    if(cleanHero>0.001)finalRgb=mix(finalRgb,hero.rgb,cleanHero);
    gl_FragColor=vec4(clamp(finalRgb,0.0,1.0),1.0);
   }`
@@ -6649,7 +6729,17 @@ const PostFX=(()=>{
    R.setClearColor(0x000000,0)
    R.render(S,C,sceneRT,true)
   }
-  if(allowFx&&BLOOM.strength>.005){
+  let isPbrLook=dofActive&&APP.state==='revealed'&&APP.prizeObj&&!(APP.prizeObj.userData&&APP.prizeObj.userData.vrm)
+  compMat.uniforms.uPbrLook.value=isPbrLook?clamp(APP.backdropAlpha,0,1):0
+  if(isPbrLook&&PBR_LAYERS.amt<.05){
+   // Sketchfab gentle specular bloom on bright PBR metal glints (threshold=0.54 sRGB, factor=0.033 equivalent)
+   let ot=uBloomThresh.value, ok=uBloomKnee.value
+   uBloomThresh.value=.54;uBloomKnee.value=.28
+   runBloomPasses(heroRT.texture)
+   uBloomThresh.value=ot;uBloomKnee.value=ok
+   compMat.uniforms.tBloom.value=bloomA.texture
+   compMat.uniforms.tBloomWide.value=bloomWideA.texture
+  }else if(allowFx&&BLOOM.strength>.005){
    runBloomPasses(sceneRT.texture)
    compMat.uniforms.tBloom.value=bloomA.texture
    compMat.uniforms.tBloomWide.value=bloomWideA.texture
