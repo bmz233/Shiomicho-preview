@@ -1226,7 +1226,7 @@ const SHELF_MAT=enhanceShiomichoMat(new T.MeshStandardMaterial({vertexColors:T.V
 const MODEL_BASE=window.__FLAT_ASSETS__?'./':'./models/'
 const HD_BASE=window.__FLAT_ASSETS__?'./':'./models/hd/'
 const PORTFOLIO_MODELS=[
- {id:'pbr_box',format:'pbr',name:'Relic Box',sub:'PBR MODEL',url:MODEL_BASE+'pbr_box.glb',thumbKey:'pbr_box',thumbUrl:MODEL_BASE+'thumbs/pbr_box.jpg',machine:'vending',row:2,tier:'ssr',canColor:'#8c6844',band:0xf3e8d2,bottle:false,portrait:false},
+ {id:'pbr_box',format:'pbr',name:'Relic Box',sub:'PBR MODEL',url:MODEL_BASE+'pbr_box.glb?v=20261231b',thumbKey:'pbr_box',thumbUrl:MODEL_BASE+'thumbs/pbr_box.jpg',machine:'vending',row:2,tier:'ssr',canColor:'#8c6844',band:0xf3e8d2,bottle:false,portrait:false},
  {id:'pbr_phantom',format:'pbr',name:'Phantom',sub:'PBR MODEL',url:MODEL_BASE+'pbr_phantom.glb',thumbKey:'pbr_phantom',thumbUrl:MODEL_BASE+'thumbs/pbr_phantom.jpg',machine:'vending',row:2,tier:'ssr',canColor:'#3d4352',band:0xe9e4dc,bottle:false,portrait:false},
  {id:'azuma01',format:'vrm',name:'Azuma 01',sub:'VRM BJD',url:MODEL_BASE+'azuma01.vrm.gz',thumbKey:'azuma01',thumbUrl:MODEL_BASE+'thumbs/azuma01.jpg',machine:'vending',row:1,tier:'ssr',canColor:'#9d86c8',band:0xf5eef9,bottle:false,portrait:true},
  {id:'azuma02',format:'vrm',name:'Azuma 02',sub:'VRM BJD',url:MODEL_BASE+'azuma02.vrm.gz',thumbKey:'azuma02',thumbUrl:MODEL_BASE+'thumbs/azuma02.jpg',machine:'vending',row:1,tier:'ssr',canColor:'#9882c2',band:0xf5eef9,bottle:false,portrait:true},
@@ -3501,7 +3501,7 @@ const PBRAssets=(()=>{
    float sVal=(1.0-scUv.y)+(scUv.x-0.5)*uLayerSlope;
    vec3 cAlb=pow(clamp(albedo,0.0,1.0),vec3(1.0/2.2));
    vec3 cRgh=vec3(clamp(mr.g*uRough,0.0,1.0));
-   vec3 cNrm=normalize(N)*0.5+0.5;
+   vec3 cNrm=uHasNorm>0.5?texture2D(tNorm,vUv).rgb:vec3(0.5,0.5,1.0);
    vec3 cMet=vec3(clamp(mr.b*uMetal,0.0,1.0));
    float aa=max(fwidth(sVal),0.0014);
    float w1=smoothstep(uLayerB.x-aa,uLayerB.x+aa,sVal);
@@ -4344,6 +4344,7 @@ const PBRAssets=(()=>{
      let jobs=list.map((hdUrl,idx)=>{
       if(!hdUrl||!imgTexs[idx])return null
       let finalUrl=window.__FLAT_ASSETS__?(HD_BASE+hdUrl.split('/').pop()):hdUrl
+      if(finalUrl.indexOf('?')<0)finalUrl+='?v=20261231b'
       return {idx,promise:new Promise(res=>{
        let im=new Image();im.crossOrigin='anonymous'
        im.onload=()=>{if(im.decode)im.decode().then(()=>res(im),()=>res(im));else res(im)}
@@ -6189,7 +6190,7 @@ function updateAnimations(dt,now){
 
  if(APP.haloAlpha>.01){
   let {center,unitScale}=getHeroBasis()
-  let hFade=1-PBR_LAYERS.amt*.85
+  let hFade=max(0,1-PBR_LAYERS.amt*1.4)
   rarityHalo.visible=hFade>.02;rarityHalo.position.copy(center).addScaledVector(_camFwd,1.1).addScaledVector(_camUp,unitScale*.14)
   rarityHalo.quaternion.copy(C.quaternion);rarityHalo.scale.setScalar(unitScale*2.55*APP.haloScale)
   rarityHaloMat.uniforms.uAlpha.value=APP.haloAlpha*hFade;rarityHaloMat.uniforms.uTime.value=now
@@ -6327,11 +6328,12 @@ const PostFX=(()=>{
    uCloudLit:ATMO.uCloudLit,uCloudShad:ATMO.uCloudShad,
    uSunGlow:ATMO.uSunGlow,uSunGlowCol:ATMO.uSunGlowCol,uSunGlowPos:ATMO.uSunGlowPos,
    uStorm:ATMO.uStorm,uLightning:ATMO.uLightning,
-   uBgTint:{value:new T.Color(0x181318)},uRayTint:{value:new T.Color(0xe6be72)},uBoost:{value:0}
+   uBgTint:{value:new T.Color(0x181318)},uRayTint:{value:new T.Color(0xe6be72)},uBoost:{value:0},
+   uLayerAmt:PBRAssets.PBR_LAYER_UNIFORMS.uLayerAmt
   },
   vertexShader:baseVert,
   fragmentShader:`uniform sampler2D tScene,tDof,tHero,tBloom,tBloomWide,tCloud;
-  uniform float uTime,uNight,uBlueH,uHeroDim,uStyle,uFlipT,uBoost,uSunGlow,uStorm,uLightning,uBloomStrength,uBloomWideMix,uBloomWarmth,uBloomNightBoost;
+  uniform float uTime,uNight,uBlueH,uHeroDim,uStyle,uFlipT,uBoost,uSunGlow,uStorm,uLightning,uBloomStrength,uBloomWideMix,uBloomWarmth,uBloomNightBoost,uLayerAmt;
   uniform vec2 uTexel,uSunGlowPos;
   uniform vec3 uSkyZenith,uSkyMid,uSkyHorizon,uCloudLit,uCloudShad,uSunGlowCol,uBgTint,uRayTint;
   varying vec2 vUv;
@@ -6434,6 +6436,7 @@ const PostFX=(()=>{
 
    vec3 finalRgb=mix(skyCol,col,base.a);
 
+   vec4 hero=vec4(0.0);
    if(uHeroDim>0.01){
     vec4 dof=texture2D(tDof,vUv);
     vec3 dofBg=skyCol*0.44*(1.0-dof.a)+dof.rgb*0.76;
@@ -6443,24 +6446,26 @@ const PostFX=(()=>{
     float studioVig=mix(0.48,0.16,smoothstep(0.10,0.88,rad));
     vec3 blurredStage=mix(uBgTint*0.42,dofBg,0.68)*studioVig+uRayTint*studioKey;
     finalRgb=mix(finalRgb,blurredStage,uHeroDim);
-    vec4 hero=texture2D(tHero,vUv);
+    hero=texture2D(tHero,vUv);
     finalRgb=finalRgb*(1.0-clamp(hero.a,0.0,1.0))+hero.rgb;
    }
 
+   float cleanHero=clamp(hero.a,0.0,1.0)*clamp(uLayerAmt,0.0,1.0);
    vec3 bloomTint=uBloomWarmth>=0.0
     ?mix(vec3(1.0),vec3(1.16,0.96,0.72),uBloomWarmth)
     :mix(vec3(1.0),vec3(0.84,0.94,1.16),-uBloomWarmth);
    float bAmt=uBloomStrength*mix(1.0,uBloomNightBoost,uNight)*(1.0-uHeroDim*0.18);
-   finalRgb+=glow*bAmt*bloomTint;
+   finalRgb+=glow*bAmt*bloomTint*(1.0-cleanHero);
 
    if(wWater>0.03){
     float fLuma=dot(finalRgb,vec3(0.299,0.587,0.114));
-    finalRgb+=vec3((cl.a-0.5)*0.075)*wWater*(0.45+0.55*fLuma)*(1.0-uHeroDim*0.65);
+    finalRgb+=vec3((cl.a-0.5)*0.075)*wWater*(0.45+0.55*fLuma)*(1.0-uHeroDim*0.65)*(1.0-cleanHero);
    }
 
    vec2 ctr=vUv-0.5;
    float vig=1.0-dot(ctr,ctr)*mix(0.14,0.24,uNight)*(1.0-uHeroDim*0.55);
    finalRgb*=mix(vec3(0.95,0.90,0.88),vec3(1.0),clamp(vig,0.0,1.0));
+   if(cleanHero>0.001)finalRgb=mix(finalRgb,hero.rgb,cleanHero);
    gl_FragColor=vec4(clamp(finalRgb,0.0,1.0),1.0);
   }`
  })
@@ -6630,7 +6635,8 @@ const PostFX=(()=>{
    let oTL=toriiWarmLight.intensity, oDL=gRig.domeLight.intensity, oLL=lanternLight.intensity, oLP=lamp.intensity
    toriiWarmLight.intensity=gRig.domeLight.intensity=lanternLight.intensity=lamp.intensity=0
    dioramaRoot.visible=false;glass.visible=false
-   heroStage.visible=hVis;vfxGroup.visible=vVis
+   heroStage.visible=hVis;vfxGroup.visible=vVis&&PBR_LAYERS.amt<.04
+   PBRAssets.PBR_LAYER_UNIFORMS.uViewSize.value.set(heroRT.width,heroRT.height)
    R.setClearColor(0x000000,0)
    R.render(S,C,heroRT,true)
    toriiWarmLight.intensity=oTL;gRig.domeLight.intensity=oDL;lanternLight.intensity=oLL;lamp.intensity=oLP
