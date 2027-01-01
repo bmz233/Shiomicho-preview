@@ -7237,9 +7237,11 @@ function updateAnimations(dt,now){
   heroFillLight.position.copy(center).addScaledVector(_camFwd,-1.5).addScaledVector(_camUp,-1.1).addScaledVector(_camRight,2.2);heroFillLight.intensity=.52
   APP.ambientAccum+=dt
   if(APP.ambientAccum>.24){
-   APP.ambientAccum=0;let isPbrMode=ud.format==='pbr'
-   // Refined studio dust motes ONLY (ZERO falling shrine petals on PBR, VRM, or Gramophone showcases!)
-   VFX.addSprite({tex:texFleck,color:isPbrMode?pal.glow:0xfff6ff,pos:center.clone().addScaledVector(_camRight,(Math.random()-.5)*unitScale*2.4).addScaledVector(_camUp,-unitScale*.5+Math.random()*unitScale*.9),vel:_camUp.clone().multiplyScalar(unitScale*(.26+Math.random()*.30)),size:unitScale*(.065+Math.random()*.045),size1:.01,alpha:isPbrMode?.48:.40,life:1.3+Math.random()*.7,additive:true,spin:0,curl:.35,order:22})
+   APP.ambientAccum=0
+   // Keep PBR studio showcase 100% clean (ZERO floating firefly/dust motes on PBR; subtle soft motes on VRM/Toon only!)
+   if(ud.format!=='pbr'){
+    VFX.addSprite({tex:texFleck,color:0xfff6ff,pos:center.clone().addScaledVector(_camRight,(Math.random()-.5)*unitScale*2.4).addScaledVector(_camUp,-unitScale*.5+Math.random()*unitScale*.9),vel:_camUp.clone().multiplyScalar(unitScale*(.26+Math.random()*.30)),size:unitScale*(.065+Math.random()*.045),size1:.01,alpha:.40,life:1.3+Math.random()*.7,additive:true,spin:0,curl:.35,order:22})
+   }
   }
  }
 
