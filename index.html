@@ -8596,16 +8596,24 @@ window.addEventListener('contextmenu',e=>{
 cv.addEventListener('mousedown',e=>{if(e.button===1)e.preventDefault()})
 cv.addEventListener('auxclick',e=>{if(e.button===1)e.preventDefault()})
 cv.addEventListener('wheel',e=>{
- // Smooth Sketchfab/Marmoset scroll-wheel zoom anchored to SCREEN CENTER (never shrinks off to the side when panned!)
+ // Smooth Sketchfab/Marmoset scroll-wheel zoom anchored to SCREEN CENTER + seamless auto-center to (0,0) at 1.0x min zoom!
  if(APP.state==='revealed'&&APP.prizeObj){
   e.preventDefault()
   let oldZ=APP.targetPrizeZoom||1
   let newZ=clamp(oldZ*Math.exp(-e.deltaY*.0015),1.0,10.4)
-  let ratio=newZ/oldZ
   let maxPan=getMaxPrizePan(newZ)
   APP.targetPrizeZoom=newZ
-  APP.targetPrizePanX=clamp((APP.targetPrizePanX||0)*ratio,-maxPan,maxPan)
-  APP.targetPrizePanY=clamp((APP.targetPrizePanY||0)*ratio,-maxPan,maxPan)
+  if(newZ<=1.001&&e.deltaY>0){
+   APP.targetPrizePanX=0;APP.targetPrizePanY=0
+  }else if(newZ<oldZ&&oldZ>1.001){
+   let ratio=(newZ-1.0)/(oldZ-1.0)
+   APP.targetPrizePanX=clamp((APP.targetPrizePanX||0)*ratio,-maxPan,maxPan)
+   APP.targetPrizePanY=clamp((APP.targetPrizePanY||0)*ratio,-maxPan,maxPan)
+  }else{
+   let ratio=newZ/oldZ
+   APP.targetPrizePanX=clamp((APP.targetPrizePanX||0)*ratio,-maxPan,maxPan)
+   APP.targetPrizePanY=clamp((APP.targetPrizePanY||0)*ratio,-maxPan,maxPan)
+  }
   return
  }
  if(APP.state!=='ready'||APP.machine!=='vending')return
